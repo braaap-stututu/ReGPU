@@ -174,6 +174,34 @@ float g_sceneScale = 1.0f;
 bool g_scenePhase = false;
 // A temporal upscaler this frame: the scene's main view draws with motion vectors and jitter.
 bool g_temporal = false;
+// Where the scene ends. A title may resolve its scene and keep drawing 3D into the same colour and depth surfaces
+// with depth testing before it resolves again: PGR3 resolves the opaque world, copies it back and then draws the
+// player's cabin, wheel and glass. Ending the scene at the first full-screen colour resolve (as before) drew those at
+// full size against depth drawn at the scene's scale: near geometry failed its depth test (the in-car view lost the
+// wheel and hands, the chase view the car's roof). A resolve counts as continued when, before the next full-screen
+// one, a draw samples this frame's scene image into the same colour surface (the copy-back, or a refraction layer)
+// and depth-tested drawing into the same colour and depth surfaces follows. Depth-tested drawing alone isn't enough:
+// a second view drawn over the surface afterwards (PGR3's rear-view mirror in the bumper view) is not the scene. The
+// next frame's scene goes on past last frame's continued resolves, as long as a later one followed.
+// REGPU_SCENE_END_FIRST=1: the first one ends it, as before (live).
+struct SceneEnds
+{
+    uint32_t count = 0;      // full-screen colour resolves so far this frame
+    uint32_t continued = 0;  // bit i: the scene was drawn back and depth-tested drawing went on after resolve i
+    uint32_t skip = 0;       // this frame: resolves that don't end the scene (from last frame's)
+    uint32_t index = 0, colorBase = ~0u, depthBase = ~0u;
+    bool watching = false;   // after resolve `index`, until the next one or a draw that continues it
+    bool copiedBack = false; // since resolve `index`: a draw sampled the scene image into its colour surface
+} g_sceneEnds;
+// Draws (colour and depth passes) so far, and the copy that ended this frame's scene (see Resolve: a second copy of
+// the same surface to the same address right after it is kept, not made again).
+uint64_t g_drawSerial = 0;
+struct SceneEndCopy
+{
+    uint64_t drawSerial = ~0ull;
+    uint32_t colorBase = ~0u, dest = ~0u;
+} g_sceneEndCopy;
+LiveSwitch g_sceneEndFirst("REGPU_SCENE_END_FIRST");
 // What reaches the temporal upscaler's motion and depth paths, summed and logged once a second while
 // REGPU_TEMPORAL_STATS is on (BeginTemporalFrame): which of the conditions for a draw's motion vectors and
 // for the scene's depth copy holds, and how often (from the FM4 and FM2 ports).
@@ -3729,6 +3757,11 @@ void BeginFrameIfNeeded()
         g_scenePhase = !stereo && !TripleMode() && (upscale || taa || filter) && g_r.frame >= g_upscale.retryFrame && (!(temporalUpscaler || taa) || ((!temporalUpscaler || g_upscale.sceneOk || anyFrame) && TemporalInit()));
         g_temporal = g_scenePhase && (temporalUpscaler || taa);
         g_sceneScale = g_scenePhase ? scale : 1.0f;
+        // (See SceneEnds: only resolves that had a later one last frame are skipped, so a scene always ends.)
+        const uint32_t ends = std::min(g_sceneEnds.count, 32u);
+        g_sceneEnds.skip = g_sceneEndFirst || ends < 2 ? 0u : g_sceneEnds.continued & ((1u << (ends - 1)) - 1u);
+        g_sceneEnds.count = g_sceneEnds.continued = 0;
+        g_sceneEnds.watching = false;
         BumpPassEpoch();
         if (g_temporal)
             BeginTemporalFrame();
@@ -11434,6 +11467,19 @@ void Resolve()
             Log("capture: resolve to %08X seen, tracing frame %llu", dest, (unsigned long long)(g_r.frame + 2));
         }
     }
+    // The scene's surface copied again right after its upscaled resolve (UpscaleScene), to the same address, with
+    // nothing drawn in between and no clear (PGR3's bumper view resolves its scene twice in a row): the EDRAM still
+    // holds the scene at its render scale, and a copy now, at full size, would replace the upscaled image with the
+    // smaller one in its top-left corner. The image there is already that copy, so it is kept.
+    // REGPU_RERESOLVE_SCENE=1: copied anyway (live).
+    static LiveSwitch reresolveScene("REGPU_RERESOLVE_SCENE");
+    if (command != 3 && sourceSelect < 4 && !(control & 0x300) && g_upscale.switchedThisFrame && !reresolveScene &&
+        g_sceneEndCopy.drawSerial == g_drawSerial && g_sceneEndCopy.colorBase == C().colorBase &&
+        g_sceneEndCopy.dest == (gpureg::Get(RB_COPY_DEST_BASE) & 0x1FFFFFFF))
+    {
+        PassMark("resolve to %08X kept (the upscaled scene image%u)", g_sceneEndCopy.dest, 0);
+        return;
+    }
     if (command != 3 && sourceSelect <= 4)
     {
         // Each tile resolves to the destination row it starts at; key the
@@ -11698,12 +11744,27 @@ void Resolve()
         }
         if (g_temporal && g_scenePhase && !depth && width >= FrameW() && rect.left == 0 && rect.right >= LONG(FrameW()))
             CopySceneDepth(rect);
-        // The main view's full image (its last tile reaches the bottom): the scene is done.
-        if (g_scenePhase && !depth && width >= FrameW() && rect.left == 0 && rect.right >= LONG(FrameW()) && rect.bottom >= LONG(FrameH()))
+        // The main view's full image (its last tile reaches the bottom): the scene is done, unless last frame went on
+        // drawing it after this resolve (SceneEnds).
+        bool sceneGoesOn = false;
+        if (!depth && width >= FrameW() && rect.left == 0 && rect.right >= LONG(FrameW()) && rect.bottom >= LONG(FrameH()))
+        {
+            const uint32_t i = g_sceneEnds.count++;
+            g_sceneEnds.watching = i < 32;
+            g_sceneEnds.copiedBack = false;
+            g_sceneEnds.index = i;
+            g_sceneEnds.colorBase = C().colorBase;
+            g_sceneEnds.depthBase = C().depthBase;
+            sceneGoesOn = i < 32 && (g_sceneEnds.skip >> i & 1);
+            if (g_scenePhase && sceneGoesOn)
+                PassMark("scene goes on after resolve %u to %08X", i, base);
+        }
+        if (g_scenePhase && !sceneGoesOn && !depth && width >= FrameW() && rect.left == 0 && rect.right >= LONG(FrameW()) && rect.bottom >= LONG(FrameH()))
         {
             if (g_temporal)
                 Bump(g_tstat.sceneDone);
             UpscaleScene(base);
+            g_sceneEndCopy = { g_drawSerial, C().colorBase, gpureg::Get(RB_COPY_DEST_BASE) & 0x1FFFFFFF };
         }
         g_r.resolved[base].swapped = swapRB;
         g_r.resolved[base].guestFormat = depth ? 0u : destFormat;
@@ -15396,6 +15457,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         Resolve();
         return;
     }
+    g_drawSerial++; // (SceneEndCopy)
     // Colour+depth (4) and depth-only (5) passes draw.
     // REGPU_SKIP_SHADERS=<hex hash>[,...]: draws whose vertex or pixel shader is listed are dropped
     // (debug: which draw makes an artefact). Read per draw, so the debug server's "env" sets it live.
@@ -15675,7 +15737,16 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         }
     }
     if (gpureg::Get(RB_DEPTHCONTROL) & 2) // depth tested: the layout a clear by another surface maps to (PropagateDepthClear)
+    {
         NoteDepthTestLayout(C().depthBase);
+        // The scene goes on after the last full-screen resolve (SceneEnds): depth-tested drawing into its surfaces.
+        if (g_sceneEnds.watching && g_sceneEnds.copiedBack && edramMode == 4 && C().colorBase == g_sceneEnds.colorBase &&
+            C().depthBase == g_sceneEnds.depthBase)
+        {
+            g_sceneEnds.continued |= 1u << g_sceneEnds.index;
+            g_sceneEnds.watching = false;
+        }
+    }
     // Temporal upscaling: the main view's draws in the scene also write motion vectors (their
     // shaders' motion variants, once compiled; until then the draw has no motion).
     const bool cullable = (initiator & 0x3F) != 8 && (initiator & 0x3F) != 1;
@@ -16721,6 +16792,10 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // HUD and menus sample ordinary textures; full-screen layers sample resolved targets
     // and must keep spanning the width (squeezing them warped the image outside 16:9).
     vc->vwide[3] = g_drawSamplesResolve ? 0.0f : 1.0f;
+    // SceneEnds: the scene image resolved this frame drawn back into the surface it came from (a copy-back, or a
+    // refraction layer reading it) before more depth-tested drawing there.
+    if (g_sceneEnds.watching && g_drawSamplesResolve && C().colorBase == g_sceneEnds.colorBase)
+        g_sceneEnds.copiedBack = true;
 
     Section(5);
     // Viewport. The viewport transform happens in the vertex shader; D3D maps 1:1.

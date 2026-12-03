@@ -27,13 +27,18 @@ void FsrRcasInputF(inout FfxFloat32 r, inout FfxFloat32 g, inout FfxFloat32 b) {
 
 #include "ffx_fsr1.h"
 
+// FSR 1 upscales and sharpens colour only. The scene's alpha is carried through, not set to 1: titles keep data
+// there that later passes read (PGR3's auto-exposure weights each pixel's luminance by the scene's alpha, and its
+// in-car view leaves the cabin out with alpha 0; with alpha 1 everywhere the dark cabin was metered and the picture
+// blew out). EASU takes it bilinearly from the source (the whole source texture is the input), RCAS from its input.
 void EasuPixel(uint2 p)
 {
     if (any(p >= outSize.xy))
         return;
     FfxFloat32x3 c;
     ffxFsrEasuFloat(c, p, con0, con1, con2, con3);
-    dst[p] = float4(c, 1);
+    const float a = src.SampleLevel(linearClamp, (float2(p) + 0.5) / float2(outSize.xy), 0).a;
+    dst[p] = float4(c, a);
 }
 
 void RcasPixel(uint2 p)
@@ -42,7 +47,7 @@ void RcasPixel(uint2 p)
         return;
     FfxFloat32 r, g, b;
     FsrRcasF(r, g, b, p, rcasCon);
-    dst[p] = float4(r, g, b, 1);
+    dst[p] = float4(r, g, b, src.Load(int3(p, 0)).a);
 }
 
 // The scene's depth (a depth-stencil surface) as a plain R32 texture for the temporal
