@@ -14751,9 +14751,124 @@ bool HudOverSkip()
     return false;
 }
 
+// VR, the HUD on its own panel for a title that draws its HUD over the scene's composite (PGR3: the tone-map composite,
+// the HUD's quads, then the front-buffer resolve; REGPU_VR_HUD_UNDER above is FM3's order). REGPU_VR_HUD_OVER=<that
+// composite's pixel shader hash>: on a stereo (or head-tracked mono) frame's first pass the surface right after the
+// composite (the scene alone) is kept and the surface cleared to transparent black, so the HUD's draws land on nothing;
+// at the next resolve that surface is the headset's HUD panel and the scene goes back under the resolve. The second
+// eye's replay skips the HUD's draws (as HudOverSkip does for a side screen). REGPU_VR_HUD_IN_VIEW=1 (live): off.
+// REGPU_VR_SHOW_HUD=1 (live): the scene not put back (the picture is the HUD panel's, on black).
+// REGPU_TRACE_HUD=1 (live): the draws between the composite and the resolve, once per switch-on (shader, blend, mask).
+ImageRef g_hudOverScene;
+int g_hudOverState = 0; // 1: the first pass's HUD draws onto the cleared surface; 2: the second eye's, skipped
+
+void CopyWholeImage(vk::Image& from, vk::Image& to)
+{
+    vk::Barriers bars;
+    bars.Add(from, vk::Use::CopySource);
+    bars.Add(to, vk::Use::CopyDest);
+    bars.Record(*C().vkList);
+    VkImageCopy c{};
+    c.srcSubresource = c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    c.extent = { std::min(from.desc.width, to.desc.width), std::min(from.desc.height, to.desc.height), 1 };
+    C().vkList->CopyImage(from.image, from.state.layout, to.image, to.state.layout, 1, &c);
+}
+
+bool VrHudOver(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
+{
+    static const uint64_t hudOver = [] {
+        const char* v = getenv("REGPU_VR_HUD_OVER");
+        return v && *v ? strtoull(v, nullptr, 16) : 0ull;
+    }();
+    if (!hudOver)
+        return false;
+    static LiveSwitch inView("REGPU_VR_HUD_IN_VIEW"), showHud("REGPU_VR_SHOW_HUD"), trace("REGPU_TRACE_HUD");
+    static bool traced = false;
+    if (!trace)
+        traced = false;
+    const bool active = (g_stereoClipX != 0.0f || regpu::xr::MonoHudPanel()) && !inView && !g_tripleSide;
+    if (g_hudOverState == 0)
+    {
+        if (!active || C().psHash != hudOver || !WidePass() || RendererIsResolveDraw() || !C().vkColor)
+            return false;
+        DrawImpl(initiator, dmaBase, dmaSize); // the composite: the scene alone
+        g_perf.draws++;
+        g_passDraws++;
+        if (g_stereoReplay)
+        {
+            g_hudOverState = 2;
+            return true;
+        }
+        vk::Image& color = *C().vkColor;
+        if (!g_hudOverScene || g_hudOverScene->desc.width != color.desc.width || g_hudOverScene->desc.height != color.desc.height ||
+            g_hudOverScene->desc.samples != color.desc.samples || g_hudOverScene->desc.format != color.desc.format)
+        {
+            vk::ImageDesc d = color.desc;
+            d.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            d.dedicated = false;
+            RetireTexture(std::move(g_hudOverScene));
+            g_hudOverScene = CreateTexture(d, "vr hud scene");
+        }
+        if (!g_hudOverScene)
+            return true;
+        CopyWholeImage(color, *g_hudOverScene.Get());
+        vk::Barriers back;
+        back.Add(color, vk::Use::ColorTarget);
+        back.Record(*C().vkList);
+        const float clear[4] = { 0, 0, 0, 0 };
+        C().vkList->ClearColor(color.target, color.Extent(), clear, 0, nullptr, color.general);
+        C().vkList->SetTargets(SurfaceTargets());
+        g_drawState.Invalidate();
+        g_hudOverState = 1;
+        if (trace && !traced)
+            Log("hud trace: composite %016llX: scene kept, surface cleared", (unsigned long long)hudOver);
+        return true;
+    }
+    if (RendererIsResolveDraw() || !active)
+    {
+        if (g_hudOverState == 1 && C().vkColor && g_hudOverScene)
+        {
+            StereoCaptureHud();
+            if (!showHud)
+            {
+                CopyWholeImage(*g_hudOverScene.Get(), *C().vkColor);
+                vk::Barriers back;
+                back.Add(*C().vkColor, vk::Use::ColorTarget);
+                back.Record(*C().vkList);
+                C().vkList->SetTargets(SurfaceTargets());
+                g_drawState.Invalidate();
+            }
+            if (trace && !traced)
+                Log("hud trace: resolve: HUD panel taken, scene put back");
+            traced = traced || trace;
+        }
+        g_hudOverState = 0;
+        return false; // (the resolve itself is drawn)
+    }
+    if (g_hudOverState == 2)
+        return true;
+    const uint32_t blend = gpureg::Get(RB_BLENDCONTROL0);
+    if (trace && !traced)
+        Log("hud trace: draw ps %016llX blend %08X mask %X", (unsigned long long)C().psHash, blend, gpureg::Get(RB_COLOR_MASK) & 0xF);
+    // The panel's alpha is its coverage: a draw blended src-alpha / one-minus-src-alpha in alpha too (PGR3's HUD,
+    // 0x07060706) would leave a*a on the cleared surface, so its alpha source factor is one (a + dst * (1 - a)).
+    if (((blend >> 16) & 0x1F) == 6 && ((blend >> 24) & 0x1F) == 7)
+    {
+        gpureg::Set(RB_BLENDCONTROL0, (blend & ~0x001F0000u) | 0x00010000u);
+        DrawImpl(initiator, dmaBase, dmaSize);
+        gpureg::Set(RB_BLENDCONTROL0, blend);
+        g_perf.draws++;
+        g_passDraws++;
+        return true;
+    }
+    return false;
+}
+
 void RendererOnDraw(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
 {
     ScanVrTag();
+    if (VrHudOver(initiator, dmaBase, dmaSize))
+        return;
     if (HudOverSkip())
         return;
     if (StereoHudDraw())
