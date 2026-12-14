@@ -120,6 +120,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 // Maximised or borderless (fullscreen) windows are left alone. Asynchronous: safe off the window's thread.
 RECT MonitorRow();
 bool SpanMonitors();
+bool ChosenMonitor(MONITORINFO& out);
 void SizeWindow(HWND hwnd, uint32_t width, uint32_t height)
 {
     if (!hwnd || !width || !height || IsZoomed(hwnd))
@@ -198,6 +199,29 @@ RECT MonitorRow()
         }
     }
     return row;
+}
+
+// REGPU_MONITOR=<n> (start-time): the display the window opens on, the number in its Windows device name
+// (\\\\.\\DISPLAY2 is 2). False: none asked for, or it isn't connected (the primary one then).
+bool ChosenMonitor(MONITORINFO& out)
+{
+    static const int want = getenv("REGPU_MONITOR") ? atoi(getenv("REGPU_MONITOR")) : 0;
+    if (want <= 0 || SpanMonitors())
+        return false;
+    struct Ctx { std::wstring name; MONITORINFO* out; bool found = false; } ctx{ L"\\\\.\\DISPLAY" + std::to_wstring(want), &out };
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM p) -> BOOL {
+        auto& c = *reinterpret_cast<Ctx*>(p);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(m, &mi) || c.name != mi.szDevice)
+            return TRUE;
+        c.out->rcMonitor = mi.rcMonitor, c.out->rcWork = mi.rcWork, c.out->dwFlags = mi.dwFlags;
+        c.found = true;
+        return FALSE;
+    }, LPARAM(&ctx));
+    if (!ctx.found)
+        Log("presenter: display %d isn't connected, using the primary one", want);
+    return ctx.found;
 }
 
 bool SpanMonitors()
@@ -448,6 +472,11 @@ void CreateWindowAndDevice()
             area = MonitorRow();
             Log("presenter: fullscreen over the monitors at %ld,%ld, %ldx%ld", area.left, area.top, area.right - area.left, area.bottom - area.top);
         }
+        else if (MONITORINFO mi{ sizeof(mi) }; ChosenMonitor(mi))
+        {
+            area = mi.rcMonitor;
+            Log("presenter: fullscreen on the chosen display at %ld,%ld, %ldx%ld", area.left, area.top, area.right - area.left, area.bottom - area.top);
+        }
         const int sw = area.right - area.left, sh = area.bottom - area.top;
         g_p.fullscreen = true;
         g_p.window = CreateWindowExW(0, L"regpu", GetSettings().windowTitle.c_str(), WS_POPUP | WS_VISIBLE, area.left, area.top, sw, sh, nullptr, nullptr,
@@ -459,8 +488,10 @@ void CreateWindowAndDevice()
             CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, wc.hInstance, nullptr);
         // (Sized from the work area's corner; triple screen: from the monitor row's left edge, so a three-screen-wide window
         // starts on the left monitor.)
-        const LONG left = SpanMonitors() ? MonitorRow().left : 0;
-        SetWindowPos(g_p.window, nullptr, left, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        LONG left = SpanMonitors() ? MonitorRow().left : 0, top = 0;
+        if (MONITORINFO mi{ sizeof(mi) }; ChosenMonitor(mi))
+            left = mi.rcWork.left, top = mi.rcWork.top;
+        SetWindowPos(g_p.window, nullptr, left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
         SizeWindow(g_p.window, outW, outH);
         ShowWindow(g_p.window, SW_SHOW);
     }

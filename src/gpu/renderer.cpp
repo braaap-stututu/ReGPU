@@ -6004,8 +6004,48 @@ std::atomic<uint32_t> g_drawStatsSeq[4]; // drawstats: draws issued, after a pip
 std::atomic<int> g_drawStats{ 0 }; // 1 armed for the next frame, 2 counting, 0 off
 std::mutex g_drawStatsMutex;
 std::map<std::pair<uint64_t, uint64_t>, std::pair<uint32_t, uint64_t>> g_drawStatsCounts; // draws, indices (NUM_INDICES)
+// A draw to several colour targets (RB_COLOR_MASK bits 4-15, pixel shader exports oC1-oC3). Pipelines here have one
+// colour target, so RendererOnDraw draws again for each further target, into that target's own surface, with a variant
+// of the pixel shader that outputs oC<n> (t_colorTarget = n: its own hash, MrtAlias), and a resolve reads the target its
+// copy asks for (Resolve). Without it oC1-oC3 were dropped and every resolve read target 0. PGR3's bloom pass writes
+// the bloom (over 0.34) and the source of its star flares (over 1.04) at once: the flares were made from the bloom, so
+// every sign, lit wall and car at night glowed. REGPU_NO_MRT=1 (live): as before.
+thread_local uint32_t t_colorTarget = 0;
+struct MrtShader
+{
+    std::atomic<uint64_t> alias{ 0 };
+    uint32_t target = 0;
+};
+MrtShader g_mrtShaders[64]; // filled in order, never removed
+std::atomic<uint32_t> g_mrtShaderCount{ 0 };
+uint32_t MrtTargetOf(uint64_t hash) // 0: not such a variant
+{
+    for (uint32_t i = 0, n = g_mrtShaderCount.load(std::memory_order_acquire); i < n; i++)
+        if (g_mrtShaders[i].alias.load(std::memory_order_relaxed) == hash)
+            return g_mrtShaders[i].target;
+    return 0;
+}
+uint64_t MrtHash(uint64_t hash, uint32_t target) { return hash ^ 0xC2B2AE3D27D4EB4Full * target; }
+bool MrtRegister(uint64_t hash, uint32_t target)
+{
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    const uint64_t alias = MrtHash(hash, target);
+    if (MrtTargetOf(alias))
+        return true;
+    const uint32_t n = g_mrtShaderCount.load(std::memory_order_relaxed);
+    if (n >= std::size(g_mrtShaders))
+        return false;
+    g_mrtShaders[n].target = target;
+    g_mrtShaders[n].alias.store(alias, std::memory_order_relaxed);
+    g_mrtShaderCount.store(n + 1, std::memory_order_release);
+    Log("colour targets: ps %016llx also draws target %u (as %016llx)", (unsigned long long)hash, target, (unsigned long long)alias);
+    return true;
+}
 bool IsPsEditAlias(uint64_t hash)
 {
+    if (MrtTargetOf(hash))
+        return true; // (kept out of the manifest and of the variants made from the base shader's hash, as an edit is)
     if (!g_psEditAny.load(std::memory_order_acquire))
         return false; // (no live shader edit this session: no lock on the draw path)
     std::lock_guard lock(g_psEditMutex);
@@ -6216,6 +6256,14 @@ const CompiledShader& GetShaderLocked(uint64_t hash, const std::vector<uint32_t>
         if (const char* expr = strchr(dbg, ':'))
             if (size_t at = cs.info.hlsl.rfind("return oC[0];"); at != std::string::npos)
                 cs.info.hlsl.replace(at, 13, std::string("return ") + (expr + 1) + ";");
+    // A further colour target's variant: its export takes target 0's place, after the alpha test (which is oC0's).
+    if (const uint32_t target = pixel ? MrtTargetOf(hash) : 0)
+    {
+        if (const size_t at = cs.info.hlsl.rfind("    oC0 *= exp2(float(int(pinfo.w)));"); at != std::string::npos)
+            cs.info.hlsl.insert(at, "    oC0 = oC" + std::to_string(target) + "; // (RendererOnDraw: colour target " + std::to_string(target) + ")\n");
+        else
+            Log("colour targets: ps %016llx: no place for target %u", (unsigned long long)hash, target);
+    }
     if (!pixel && g_psEdits.load(std::memory_order_relaxed))
     {
         std::string stmt;
@@ -10555,7 +10603,10 @@ float4 ps(float4 pos : SV_Position) : SV_Target
     float p[17];
     [unroll] for (uint k = 0; k < 17; k++) p[k] = asfloat(q[k / 4][k % 4]);
     const float4 c = src.Load(int3(pos.xy, 0));
-    return float4(Curve(c.r, p), Curve(c.g, p), Curve(c.b, p), c.a);
+    float3 o = float3(Curve(c.r, p), Curve(c.g, p), Curve(c.b, p));
+    const float e = asfloat(q4.y);
+    if (e != 1.0) o = pow(max(o, 0.0), e);
+    return float4(o, c.a);
 }
 )";
         const VkFormat formats[2] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM };
@@ -10593,6 +10644,14 @@ SamplerState s : register(s0);
 // The console's display maps the front buffer through a 256-entry table the title uploads
 // (DC_LUT_30_COLOR), often not the identity (one title's darkens by about x^1.15, with a darker
 // toe: without it the picture was ~20% brighter than the console's). REGPU_NO_GAMMA=1 shows the front buffer as is.
+// REGPU_BRIGHTNESS=<percent> (live, 50-200, 100 = the game's own): the player's brightness, on top of the ramp: the shown
+// value to the power 100/percent. Black and white stay put; 130 lifts mid grey from 0.50 to 0.59.
+float BrightnessExponent()
+{
+    const char* v = getenv("REGPU_BRIGHTNESS");
+    const int percent = v && *v ? atoi(v) : 100;
+    return percent <= 0 || percent == 100 ? 1.0f : 100.0f / float(std::clamp(percent, 50, 200));
+}
 std::atomic<uint32_t> g_gammaTable[256];
 std::atomic<bool> g_gammaSet{ false };
 // The piecewise-linear ramp (DC_LUT_PWL_DATA), which the display uses for a k_2_10_10_10 front
@@ -10694,7 +10753,8 @@ vk::Image* GradeFrontBuffer(vk::Image* image, bool pwl, GradeJob* direct = nullp
     static LiveSwitch off("REGPU_NO_GAMMA"), noPwl("REGPU_NO_GAMMA_PWL");
     pwl = pwl && !noPwl && g_gammaPwlSet.load(std::memory_order_relaxed);
     const bool noRamp = off || (!pwl && !g_gammaSet.load(std::memory_order_relaxed));
-    if ((noRamp && !into) || !InitUpscale())
+    const float exponent = BrightnessExponent();
+    if ((noRamp && exponent == 1.0f && !into) || !InitUpscale())
         return nullptr;
     // 17 points of the ramp (green; the title writes equal channels), at x = k/16.
     float points[17];
@@ -10728,11 +10788,12 @@ vk::Image* GradeFrontBuffer(vk::Image* image, bool pwl, GradeJob* direct = nullp
         h = (h ^ uint32_t(pt * 65535.0f)) * 0x100000001B3ull;
     if (loggedHash.exchange(h) != h && logs++ < 4)
         Log("gamma: display ramp (%s): %.3f %.3f %.3f %.3f %.3f ... %.3f", pwl ? "PWL" : "table", points[0], points[1], points[2], points[4], points[8], points[16]);
-    if (identity && !into)
+    if (identity && exponent == 1.0f && !into)
         return nullptr;
     const vk::ImageDesc& desc = image->desc;
     uint32_t c[24] = {};
     memcpy(c, points, sizeof(points));
+    c[17] = std::bit_cast<uint32_t>(exponent);
     c[20] = desc.width;
     c[21] = desc.height;
     if (direct && !into && g_upscale.gammaDraw[0])
@@ -11405,8 +11466,36 @@ void ClearColor(uint32_t format, uint32_t lo, uint32_t hi, float out[4])
     }
 }
 
+// RB_COLOR1_INFO..RB_COLOR3_INFO, RB_BLENDCONTROL1..3.
+constexpr uint32_t kColorInfo[4] = { RB_COLOR_INFO, 0x2003, 0x2004, 0x2005 }, kBlendControl[4] = { RB_BLENDCONTROL0, 0x2209, 0x220A, 0x220B };
+bool MrtOn()
+{
+    static LiveSwitch off("REGPU_NO_MRT");
+    return !off;
+}
+
+// Registers changed for one draw or resolve, put back at the end.
+struct RegisterSwap
+{
+    uint32_t index[4], old[4], count = 0;
+    void Set(uint32_t reg, uint32_t value)
+    {
+        index[count] = reg, old[count++] = gpureg::Get(reg);
+        gpureg::Set(reg, value);
+    }
+    ~RegisterSwap()
+    {
+        while (count)
+            count--, gpureg::Set(index[count], old[count]);
+    }
+};
+
 void Resolve()
 {
+    // The colour target the copy reads (RB_COPY_CONTROL bits 0-2: 0-3 colour, 4 depth).
+    RegisterSwap swap;
+    if (const uint32_t source = gpureg::Get(RB_COPY_CONTROL) & 7; source >= 1 && source <= 3 && MrtOn())
+        swap.Set(RB_COLOR_INFO, gpureg::Get(kColorInfo[source]));
     g_resolveEpoch++; // texture bindings may now map to a new resolve
     if (!g_r.ok)
         Init();
@@ -14864,6 +14953,41 @@ bool VrHudOver(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     return false;
 }
 
+// The colour targets after the first (see t_colorTarget).
+static void DrawOtherTargets(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
+{
+    const uint32_t mask = gpureg::Get(RB_COLOR_MASK);
+    if (!(mask & 0xFFF0) || !C().psHash || C().psCode.empty() || RendererIsResolveDraw() || !MrtOn())
+        return;
+    thread_local std::unordered_map<uint64_t, uint32_t> exports; // pixel shader -> the targets it writes (bits 1-3)
+    const uint64_t ps = C().psHash;
+    auto it = exports.find(ps);
+    if (it == exports.end())
+    {
+        uint32_t targets = 0;
+        const CompiledShader& cs = GetShader(ps, C().psCode, true);
+        for (uint32_t t = 1; t < 4; t++)
+            if (cs.info.hlsl.find("oC" + std::to_string(t) + ".") != std::string::npos && MrtRegister(ps, t))
+                targets |= 1u << t;
+        it = exports.emplace(ps, targets).first;
+    }
+    for (uint32_t t = 1; t < 4; t++)
+    {
+        if (!(it->second >> t & 1) || !(mask >> (4 * t) & 0xF))
+            continue;
+        RegisterSwap swap;
+        swap.Set(RB_COLOR_INFO, gpureg::Get(kColorInfo[t]));
+        swap.Set(RB_COLOR_MASK, mask >> (4 * t) & 0xF);
+        swap.Set(RB_BLENDCONTROL0, gpureg::Get(kBlendControl[t]));
+        // The first draw has written the depth: the same pixels pass when equal, and nothing is written twice.
+        if (const uint32_t depth = gpureg::Get(RB_DEPTHCONTROL); (depth & 6) == 6)
+            swap.Set(RB_DEPTHCONTROL, (depth & ~4u) | 2u << 4); // (Z write off, function bits 4-6: less 1, equal 2, greater 4)
+        t_colorTarget = t;
+        DrawImpl(initiator, dmaBase, dmaSize);
+        t_colorTarget = 0;
+    }
+}
+
 void RendererOnDraw(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
 {
     ScanVrTag();
@@ -14891,12 +15015,14 @@ void RendererOnDraw(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (!g_perfTiming)
     {
         DrawImpl(initiator, dmaBase, dmaSize);
+        DrawOtherTargets(initiator, dmaBase, dmaSize);
         g_perf.draws++;
         g_passDraws++;
         return;
     }
     const auto t0 = std::chrono::steady_clock::now();
     DrawImpl(initiator, dmaBase, dmaSize);
+    DrawOtherTargets(initiator, dmaBase, dmaSize);
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     g_perf.drawSeconds += seconds;
     g_frameEvents.worstDrawMs = std::max(g_frameEvents.worstDrawMs, seconds * 1000.0);
@@ -15635,7 +15761,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     struct PsAlias
     {
         uint64_t real, realVs;
-        PsAlias() : real(C().psHash), realVs(C().vsHash) { C().psHash = PsEditAlias(real); C().vsHash = PsEditAlias(realVs); }
+        PsAlias() : real(C().psHash), realVs(C().vsHash) { C().psHash = t_colorTarget ? MrtHash(real, t_colorTarget) : PsEditAlias(real); C().vsHash = PsEditAlias(realVs); }
         ~PsAlias() { C().psHash = real; C().vsHash = realVs; }
     } psAlias;
     const CompiledShader& vs = GetShader(C().vsHash, C().vsCode, false);

@@ -62,7 +62,8 @@ void DepthCopyMain(uint3 id : SV_DispatchThreadID)
 }
 
 // The display gamma table, as the console's display applies it to the front buffer: 17
-// points (con0..con3, rcasCon.x; floats) at 0, 1/16 .. 1, linear between; outSize the size.
+// points (con0..con3, rcasCon.x; floats) at 0, 1/16 .. 1, linear between; outSize the size. rcasCon.y (float bits): an
+// exponent on the result, the player's brightness (REGPU_BRIGHTNESS; 1 none).
 float GammaCurve(float x, float p[17])
 {
     const float f = saturate(x) * 16.0;
@@ -80,7 +81,11 @@ void GammaMain(uint3 id : SV_DispatchThreadID)
     [unroll] for (uint k = 0; k < 17; k++)
         p[k] = asfloat(q[k / 4][k % 4]);
     const float4 c = src.Load(int3(id.xy, 0));
-    dst[id.xy] = float4(GammaCurve(c.r, p), GammaCurve(c.g, p), GammaCurve(c.b, p), c.a);
+    float3 o = float3(GammaCurve(c.r, p), GammaCurve(c.g, p), GammaCurve(c.b, p));
+    const float e = asfloat(rcasCon.y);
+    if (e != 1.0)
+        o = pow(max(o, 0.0), e);
+    dst[id.xy] = float4(o, c.a);
 }
 
 // Debug view of a temporal upscaler input, written at the output's size (from the FM4 and FM2 ports).
